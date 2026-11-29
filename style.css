@@ -1,0 +1,4 @@
+/* Tambahan kustomisasi styling jika diperlukan */
+body {
+    user-select: none; /* Mencegah teks diseleksi saat ujian CBT */
+}
