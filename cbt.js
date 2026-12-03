@@ -797,6 +797,7 @@ async function renderSiswaCBTView(container, currentUser) {
         const jumlahButir = Array.isArray(tugas.soal_list) ? tugas.soal_list.length : 0;
         const riwayat = nilaiMap.get(String(tugas.id));
         const sudahSelesai = riwayat?.status_pengerjaan === 'Selesai';
+        const sedangDikerjakan = riwayat?.status_pengerjaan === 'Sedang Mengerjakan';
         const terblokir = riwayat?.status_pengerjaan === 'Diskors/Diblokir';
 
         listDiv.innerHTML += `
@@ -814,13 +815,13 @@ async function renderSiswaCBTView(container, currentUser) {
                         </div>
                     ` : ''}
                 </div>
-                ${terblokir ? `
-                    <button disabled class="bg-rose-100 text-rose-600 px-4 py-2 rounded-lg text-sm font-semibold cursor-not-allowed text-center">
-                        Akses Ujian Diblokir
+                ${(sudahSelesai || terblokir) ? `
+                    <button disabled class="${terblokir ? 'bg-rose-100 text-rose-600' : 'bg-slate-200 text-slate-600'} px-4 py-2 rounded-lg text-sm font-semibold cursor-not-allowed text-center">
+                        ${terblokir ? 'Akses Ujian Diblokir' : 'Sudah Dikerjakan (Selesai)'}
                     </button>
                 ` : `
-                    <button data-id="${tugas.id}" class="btn-mulai ${sudahSelesai ? 'bg-blue-600 hover:bg-blue-700' : 'bg-emerald-600 hover:bg-emerald-700'} text-white px-4 py-2 rounded-lg text-sm font-semibold transition text-center">
-                        ${sudahSelesai ? 'Kerjakan Ulang' : 'Kerjakan Sekarang'}
+                    <button data-id="${tugas.id}" class="btn-mulai bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg text-sm font-semibold transition text-center">
+                        ${sedangDikerjakan ? 'Lanjutkan Mengerjakan' : 'Kerjakan Sekarang'}
                     </button>
                 `}
             </div>
@@ -847,7 +848,6 @@ async function mulaiCBT(tugas, currentUser, rootContainer) {
     let currentPage = 0;
 
     // Menyimpan jawaban sementara per indeks soal selama navigasi antar halaman
-    // Format: { 0: 'A', 1: ['A', 'C'], 2: 'Teks esai...' }
     const draftJawaban = {};
     let jawabanBebasText = '';
 
@@ -858,49 +858,31 @@ async function mulaiCBT(tugas, currentUser, rootContainer) {
         .eq('siswa_id', currentUser.id)
         .maybeSingle();
 
-    let tabViolations = existingNilai ? (existingNilai.pelanggaran_tab || 0) : 0;
-
-    const handleVisibilityChange = async () => {
-        if (document.hidden) {
-            tabViolations++;
-            const counterEl = document.getElementById('count-val');
-            if (counterEl) counterEl.innerText = tabViolations;
-
-            if (!existingNilai) {
-                const { data: inserted } = await supabase.from('nilai').insert([{
-                    tugas_id: tugas.id,
-                    siswa_id: currentUser.id,
-                    pelanggaran_tab: tabViolations,
-                    status_pengerjaan: tabViolations >= 3 ? 'Diskors/Diblokir' : 'Sedang Mengerjakan'
-                }]).select('*').maybeSingle();
-                existingNilai = inserted;
-            } else {
-                const { data: updated } = await supabase.from('nilai').update({
-                    pelanggaran_tab: tabViolations,
-                    status_pengerjaan: tabViolations >= 3 ? 'Diskors/Diblokir' : 'Sedang Mengerjakan'
-                }).eq('id', existingNilai.id).select('*').maybeSingle();
-                if (updated) existingNilai = updated;
-            }
-
-            if (tabViolations >= 3) {
-                document.removeEventListener('visibilitychange', handleVisibilityChange);
-                workspace.innerHTML = `
-                    <div class="p-8 text-center space-y-4">
-                        <h3 class="text-xl font-bold text-red-600">Ujian Telah Dikunci Otomatis</h3>
-                        <p class="text-slate-600 text-sm">Sistem mendeteksi perpindahan tab melebihi batas toleransi (3 kali).</p>
-                        <button id="btn-kembali-terblokir" class="bg-slate-800 text-white px-5 py-2 rounded-lg text-sm font-semibold">Kembali ke Daftar Tugas</button>
-                    </div>
-                `;
-                document.getElementById('btn-kembali-terblokir')?.addEventListener('click', () => {
-                    renderSiswaCBTView(rootContainer, currentUser);
-                });
-            }
+    // Muat draf jawaban sebelumnya jika siswa keluar dari web lalu membuka kembali
+    if (existingNilai?.jawaban_siswa && typeof existingNilai.jawaban_siswa === 'object') {
+        if (soalList.length > 0) {
+            soalList.forEach((s, idx) => {
+                const rawVal = existingNilai.jawaban_siswa[`soal_${idx + 1}`];
+                if (rawVal !== undefined && rawVal !== null && String(rawVal) !== '') {
+                    if (s.tipe === 'checkbox') {
+                        draftJawaban[idx] = String(rawVal)
+                            .split(',')
+                            .map(v => v.trim().toUpperCase())
+                            .filter(Boolean)
+                            .sort();
+                    } else {
+                        draftJawaban[idx] = String(rawVal);
+                    }
+                }
+            });
+        } else if (existingNilai.jawaban_siswa.jawaban_bebas) {
+            jawabanBebasText = String(existingNilai.jawaban_siswa.jawaban_bebas);
         }
-    };
+    }
 
-    document.addEventListener('visibilitychange', handleVisibilityChange);
+    let tabViolations = existingNilai ? (existingNilai.pelanggaran_tab || 0) : 0;
+    let isFinishedOrExited = false;
 
-    // Simpan jawaban dari halaman yang sedang aktif sebelum pindah halaman / submit
     function saveCurrentPageAnswer() {
         if (soalList.length === 0) {
             const bebasEl = document.getElementById('jawab_bebas');
@@ -925,6 +907,197 @@ async function mulaiCBT(tugas, currentUser, rootContainer) {
         }
     }
 
+    function buildJawabanDanSkor() {
+        let totalObjektif = 0;
+        let skorObjektif = 0;
+        const jawabanRecord = {};
+
+        if (soalList.length > 0) {
+            soalList.forEach((itemSoal, idx) => {
+                const ans = draftJawaban[idx];
+                if (itemSoal.tipe === 'pg') {
+                    totalObjektif++;
+                    const pilihan = String(ans || '').trim().toUpperCase();
+                    jawabanRecord[`soal_${idx + 1}`] = pilihan;
+                    if (pilihan && pilihan === (itemSoal.kunci || '').trim().toUpperCase()) {
+                        skorObjektif += 1;
+                    }
+                } else if (itemSoal.tipe === 'checkbox') {
+                    totalObjektif++;
+                    const dipilih = Array.isArray(ans)
+                        ? ans.map(x => String(x).trim().toUpperCase()).sort()
+                        : [];
+                    const kunciArr = (itemSoal.kunci || '')
+                        .split(',')
+                        .map(k => k.trim().toUpperCase())
+                        .filter(Boolean)
+                        .sort();
+
+                    jawabanRecord[`soal_${idx + 1}`] = dipilih.join(',');
+
+                    if (dipilih.length === kunciArr.length && dipilih.every((val, i) => val === kunciArr[i])) {
+                        skorObjektif += 1;
+                    }
+                } else {
+                    jawabanRecord[`soal_${idx + 1}`] = String(ans || '');
+                }
+            });
+        } else {
+            jawabanRecord.jawaban_bebas = jawabanBebasText;
+        }
+
+        const skorAkhir = totalObjektif > 0 ? Math.round((skorObjektif / totalObjektif) * 100) : null;
+        return { jawabanRecord, skorAkhir };
+    }
+
+    async function persistNilai(statusTarget, options = {}) {
+        const { useKeepalive = false, calculateScore = true } = options;
+        saveCurrentPageAnswer();
+
+        const { jawabanRecord, skorAkhir } = buildJawabanDanSkor();
+        const finalStatus = tabViolations >= 3
+            ? 'Diskors/Diblokir'
+            : (statusTarget || existingNilai?.status_pengerjaan || 'Sedang Mengerjakan');
+
+        const nilaiPayload = {
+            tugas_id: tugas.id,
+            siswa_id: currentUser.id,
+            jawaban_siswa: jawabanRecord,
+            pelanggaran_tab: tabViolations,
+            status_pengerjaan: finalStatus
+        };
+
+        if (calculateScore && finalStatus === 'Selesai') {
+            nilaiPayload.skor = skorAkhir;
+        } else if (existingNilai?.skor !== undefined && existingNilai?.skor !== null) {
+            nilaiPayload.skor = existingNilai.skor;
+        }
+
+        // Mode keepalive saat menutup/meninggalkan halaman web agar request tidak mudah terputus
+        if (useKeepalive && supabase?.supabaseUrl && supabase?.supabaseKey) {
+            const headers = {
+                'Content-Type': 'application/json',
+                'apikey': supabase.supabaseKey,
+                'Authorization': `Bearer ${supabase.supabaseKey}`,
+                'Prefer': 'return=representation'
+            };
+
+            try {
+                if (existingNilai?.id) {
+                    const url = `${supabase.supabaseUrl}/rest/v1/nilai?id=eq.${encodeURIComponent(existingNilai.id)}`;
+                    await fetch(url, {
+                        method: 'PATCH',
+                        headers,
+                        body: JSON.stringify(nilaiPayload),
+                        keepalive: true
+                    });
+                } else {
+                    const url = `${supabase.supabaseUrl}/rest/v1/nilai`;
+                    await fetch(url, {
+                        method: 'POST',
+                        headers,
+                        body: JSON.stringify([nilaiPayload]),
+                        keepalive: true
+                    });
+                }
+                return { error: null, skorAkhir };
+            } catch (err) {
+                return { error: err, skorAkhir };
+            }
+        }
+
+        if (existingNilai?.id) {
+            const { data, error } = await supabase
+                .from('nilai')
+                .update(nilaiPayload)
+                .eq('id', existingNilai.id)
+                .select('*')
+                .maybeSingle();
+            if (data) existingNilai = data;
+            return { error, skorAkhir };
+        }
+
+        const { data: cekAda, error: cekErr } = await supabase
+            .from('nilai')
+            .select('*')
+            .eq('tugas_id', tugas.id)
+            .eq('siswa_id', currentUser.id)
+            .maybeSingle();
+
+        if (cekErr) return { error: cekErr, skorAkhir };
+
+        if (cekAda?.id) {
+            const { data, error } = await supabase
+                .from('nilai')
+                .update(nilaiPayload)
+                .eq('id', cekAda.id)
+                .select('*')
+                .maybeSingle();
+            if (data) existingNilai = data;
+            return { error, skorAkhir };
+        }
+
+        const { data: inserted, error } = await supabase
+            .from('nilai')
+            .insert([nilaiPayload])
+            .select('*')
+            .maybeSingle();
+        if (inserted) existingNilai = inserted;
+        return { error, skorAkhir };
+    }
+
+    // Catat otomatis bahwa siswa sudah mulai mengerjakan saat klik "Kerjakan"
+    if (!existingNilai) {
+        await persistNilai('Sedang Mengerjakan', { calculateScore: false });
+    }
+
+    const cleanupListeners = () => {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+        window.removeEventListener('pagehide', handlePageExit);
+        window.removeEventListener('beforeunload', handlePageExit);
+        workspace.onclick = null;
+    };
+
+    // Simpan otomatis jika siswa keluar dari web (sengaja tutup tab/browser atau tidak sengaja keluar)
+    const handlePageExit = () => {
+        if (isFinishedOrExited) return;
+        persistNilai(existingNilai?.status_pengerjaan || 'Sedang Mengerjakan', {
+            useKeepalive: true,
+            calculateScore: false
+        });
+    };
+
+    const handleVisibilityChange = async () => {
+        if (isFinishedOrExited) return;
+        if (document.hidden) {
+            tabViolations++;
+            const counterEl = document.getElementById('count-val');
+            if (counterEl) counterEl.innerText = tabViolations;
+
+            const statusBaru = tabViolations >= 3 ? 'Diskors/Diblokir' : 'Sedang Mengerjakan';
+            await persistNilai(statusBaru, { calculateScore: false });
+
+            if (tabViolations >= 3) {
+                isFinishedOrExited = true;
+                cleanupListeners();
+                workspace.innerHTML = `
+                    <div class="p-8 text-center space-y-4">
+                        <h3 class="text-xl font-bold text-red-600">Ujian Telah Dikunci Otomatis</h3>
+                        <p class="text-slate-600 text-sm">Sistem mendeteksi perpindahan tab melebihi batas toleransi (3 kali). Jawaban Anda sudah tersimpan.</p>
+                        <button id="btn-kembali-terblokir" class="bg-slate-800 text-white px-5 py-2 rounded-lg text-sm font-semibold">Kembali ke Daftar Tugas</button>
+                    </div>
+                `;
+                document.getElementById('btn-kembali-terblokir')?.addEventListener('click', () => {
+                    renderSiswaCBTView(rootContainer, currentUser);
+                });
+            }
+        }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageExit);
+    window.addEventListener('beforeunload', handlePageExit);
+
     function isSoalAnswered(idx) {
         const val = draftJawaban[idx];
         if (Array.isArray(val)) return val.length > 0;
@@ -934,7 +1107,7 @@ async function mulaiCBT(tugas, currentUser, rootContainer) {
     function renderCurrentPage() {
         const isLastPage = currentPage === totalPages - 1;
         const isFirstPage = currentPage === 0;
-        const s = soalList[currentPage];
+        const s = soalList[currentPage] || {};
 
         workspace.innerHTML = `
             <!-- Header Ujian -->
@@ -942,7 +1115,7 @@ async function mulaiCBT(tugas, currentUser, rootContainer) {
                 <div>
                     <span class="text-xs font-bold uppercase text-blue-600">${tugas.mata_pelajaran || 'Umum'}</span>
                     <h2 class="text-xl font-bold text-slate-800">${tugas.judul}</h2>
-                    <p class="text-xs text-slate-500">Dilarang berpindah tab! Maksimal 3 kali peringatan.</p>
+                    <p class="text-xs text-slate-500">Dilarang berpindah tab! Maksimal 3 kali peringatan. Progres otomatis tersimpan.</p>
                 </div>
                 <div class="flex items-center gap-2">
                     <span class="text-xs font-bold bg-blue-50 text-blue-700 border border-blue-200 px-3 py-1.5 rounded-lg">
@@ -954,20 +1127,33 @@ async function mulaiCBT(tugas, currentUser, rootContainer) {
                 </div>
             </div>
 
-            <!-- Navigasi Nomor Soal Cepat -->
+            <!-- Navigasi Nomor Soal Cepat (Simpel & Elegan) -->
             ${soalList.length > 1 ? `
                 <div class="mb-5 pb-4 border-b">
-                    <p class="text-xs font-bold uppercase text-slate-500 mb-2.5">Navigasi Nomor Soal:</p>
-                    <div class="flex flex-wrap gap-2">
+                    <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                        <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Nomor Soal</span>
+                        <div class="flex items-center gap-3 text-[11px] text-slate-500">
+                            <span class="inline-flex items-center gap-1"><i style="display:inline-block;width:10px;height:10px;border-radius:3px;background:#2563eb;"></i> Aktif</span>
+                            <span class="inline-flex items-center gap-1"><i style="display:inline-block;width:10px;height:10px;border-radius:3px;background:#dcfce7;border:1px solid #4ade80;"></i> Terjawab</span>
+                            <span class="inline-flex items-center gap-1"><i style="display:inline-block;width:10px;height:10px;border-radius:3px;background:#f8fafc;border:1px solid #cbd5e1;"></i> Belum</span>
+                        </div>
+                    </div>
+                    <div style="display: flex; flex-wrap: wrap; gap: 6px; max-height: 116px; overflow-y: auto; padding: 2px;">
                         ${soalList.map((_, i) => {
                             const active = i === currentPage;
                             const answered = isSoalAnswered(i);
-                            let btnClass = 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200';
-                            if (active) btnClass = 'bg-blue-600 text-white border-blue-600 ring-2 ring-blue-200';
-                            else if (answered) btnClass = 'bg-emerald-100 text-emerald-800 border-emerald-400';
+
+                            let inlineStyle = 'width: 34px; height: 34px; flex: 0 0 34px; border-radius: 8px; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: all .15s ease;';
+                            if (active) {
+                                inlineStyle += 'background: #2563eb; color: #ffffff; border: 1px solid #2563eb; box-shadow: 0 0 0 2px rgba(37,99,235,0.2);';
+                            } else if (answered) {
+                                inlineStyle += 'background: #dcfce7; color: #166534; border: 1px solid #4ade80;';
+                            } else {
+                                inlineStyle += 'background: #f8fafc; color: #334155; border: 1px solid #cbd5e1;';
+                            }
 
                             return `
-                                <button type="button" data-goto="${i}" style="min-width: 40px; min-height: 40px; padding: 0 8px; font-size: 14px; line-height: 1;" class="btn-goto-soal inline-flex items-center justify-center rounded-lg border font-bold transition cursor-pointer ${btnClass}">
+                                <button type="button" class="btn-goto-soal" data-goto="${i}" style="${inlineStyle}" title="Soal ${i + 1}">
                                     ${i + 1}
                                 </button>
                             `;
@@ -975,6 +1161,7 @@ async function mulaiCBT(tugas, currentUser, rootContainer) {
                     </div>
                 </div>
             ` : ''}
+
             <!-- Konten Soal Halaman Ini -->
             <div id="area-butir-soal" class="space-y-4">
                 ${soalList.length > 0 ? (() => {
@@ -995,7 +1182,7 @@ async function mulaiCBT(tugas, currentUser, rootContainer) {
                             ` : ''}
 
                             <div class="flex items-start justify-between gap-2">
-                                <p class="font-semibold text-slate-800 text-base leading-relaxed">${currentPage + 1}. ${s.pertanyaan}</p>
+                                <p class="font-semibold text-slate-800 text-base leading-relaxed">${currentPage + 1}. ${s.pertanyaan || ''}</p>
                                 <span class="text-[10px] font-bold uppercase px-2.5 py-1 rounded bg-slate-200 text-slate-700 shrink-0">
                                     ${s.tipe === 'checkbox' ? 'Pilih >1 (Checkbox)' : s.tipe === 'esai' ? 'Esai' : 'Pilihan Ganda'}
                                 </span>
@@ -1042,7 +1229,7 @@ async function mulaiCBT(tugas, currentUser, rootContainer) {
                 `}
             </div>
 
-            <!-- Footer Navigasi Halaman (Sebelumnya / Next / Kirim di Halaman Akhir) -->
+            <!-- Footer Navigasi Halaman -->
             <div class="mt-6 pt-4 border-t flex flex-wrap justify-between items-center gap-3">
                 <div class="flex gap-2">
                     <button type="button" id="btn-batal-cbt" class="bg-slate-100 text-slate-600 px-4 py-2.5 rounded-lg font-semibold text-sm hover:bg-slate-200 transition">
@@ -1069,12 +1256,14 @@ async function mulaiCBT(tugas, currentUser, rootContainer) {
             </div>
         `;
 
-        // Klik lompat nomor soal
-        workspace.querySelectorAll('.btn-goto-soal').forEach(btn => {
-            btn.addEventListener('click', () => {
+        // Auto-save draf setiap kali jawaban berubah
+        workspace.querySelectorAll('input[name="jawab_soal_active"], input[name="jawab_chk_active"], #jawab_esai_active, #jawab_bebas').forEach(el => {
+            el.addEventListener('change', () => {
                 saveCurrentPageAnswer();
-                currentPage = parseInt(btn.dataset.goto, 10);
-                renderCurrentPage();
+                persistNilai(existingNilai?.status_pengerjaan || 'Sedang Mengerjakan', { calculateScore: false });
+            });
+            el.addEventListener('input', () => {
+                saveCurrentPageAnswer();
             });
         });
 
@@ -1084,6 +1273,7 @@ async function mulaiCBT(tugas, currentUser, rootContainer) {
             if (currentPage > 0) {
                 currentPage--;
                 renderCurrentPage();
+                persistNilai(existingNilai?.status_pengerjaan || 'Sedang Mengerjakan', { calculateScore: false });
             }
         });
 
@@ -1093,15 +1283,38 @@ async function mulaiCBT(tugas, currentUser, rootContainer) {
             if (currentPage < totalPages - 1) {
                 currentPage++;
                 renderCurrentPage();
+                persistNilai(existingNilai?.status_pengerjaan || 'Sedang Mengerjakan', { calculateScore: false });
             }
         });
 
-        // Tombol Keluar
-        document.getElementById('btn-batal-cbt')?.addEventListener('click', () => {
-            if (!confirm('Keluar dari tampilan pengerjaan? Jawaban yang belum dikirim tidak akan tersimpan.')) return;
-            document.removeEventListener('visibilitychange', handleVisibilityChange);
-            workspace.classList.add('hidden');
-            if (listPanel) listPanel.classList.remove('hidden');
+        // Tombol Keluar: simpan jawaban & tandai otomatis sudah mengerjakan ('Selesai')
+        document.getElementById('btn-batal-cbt')?.addEventListener('click', async () => {
+            if (!confirm('Keluar sekarang? Jawaban yang sudah terisi akan disimpan dan Anda dianggap telah mengerjakan soal ini.')) return;
+
+            isFinishedOrExited = true;
+            cleanupListeners();
+
+            const btnKeluar = document.getElementById('btn-batal-cbt');
+            if (btnKeluar) {
+                btnKeluar.disabled = true;
+                btnKeluar.textContent = 'Menyimpan...';
+            }
+
+            const { error: exitErr, skorAkhir } = await persistNilai('Selesai', { calculateScore: true });
+            if (exitErr) {
+                alert('Gagal menyimpan data saat keluar: ' + exitErr.message);
+                if (btnKeluar) {
+                    btnKeluar.disabled = false;
+                    btnKeluar.textContent = 'Keluar';
+                }
+                isFinishedOrExited = false;
+                return;
+            }
+
+            alert(skorAkhir !== null
+                ? `Jawaban tersimpan dan status ditandai Selesai. Skor Objektif: ${skorAkhir}`
+                : 'Jawaban tersimpan dan status ditandai telah dikerjakan (Selesai).');
+            await renderSiswaCBTView(rootContainer, currentUser);
         });
 
         // Tombol Kirim Jawaban di Halaman Akhir
@@ -1117,62 +1330,13 @@ async function mulaiCBT(tugas, currentUser, rootContainer) {
                 if (!confirm(pesanKonfirmasi)) return;
             }
 
-            document.removeEventListener('visibilitychange', handleVisibilityChange);
-
             const btnKirim = document.getElementById('btn-kirim-cbt');
             if (btnKirim) {
                 btnKirim.disabled = true;
                 btnKirim.textContent = 'Mengirim...';
             }
 
-            let totalObjektif = 0;
-            let skorObjektif = 0;
-            const jawabanRecord = {};
-
-            if (soalList.length > 0) {
-                soalList.forEach((itemSoal, idx) => {
-                    const ans = draftJawaban[idx];
-                    if (itemSoal.tipe === 'pg') {
-                        totalObjektif++;
-                        const pilihan = String(ans || '').trim().toUpperCase();
-                        jawabanRecord[`soal_${idx + 1}`] = pilihan;
-                        if (pilihan && pilihan === (itemSoal.kunci || '').trim().toUpperCase()) {
-                            skorObjektif += 1;
-                        }
-                    } else if (itemSoal.tipe === 'checkbox') {
-                        totalObjektif++;
-                        const dipilih = Array.isArray(ans)
-                            ? ans.map(x => String(x).trim().toUpperCase()).sort()
-                            : [];
-                        const kunciArr = (itemSoal.kunci || '')
-                            .split(',')
-                            .map(k => k.trim().toUpperCase())
-                            .filter(Boolean)
-                            .sort();
-
-                        jawabanRecord[`soal_${idx + 1}`] = dipilih.join(',');
-
-                        if (dipilih.length === kunciArr.length && dipilih.every((val, i) => val === kunciArr[i])) {
-                            skorObjektif += 1;
-                        }
-                    } else {
-                        jawabanRecord[`soal_${idx + 1}`] = String(ans || '');
-                    }
-                });
-            } else {
-                jawabanRecord.jawaban_bebas = jawabanBebasText;
-            }
-
-            const skorAkhir = totalObjektif > 0 ? Math.round((skorObjektif / totalObjektif) * 100) : null;
-
-            const { error: saveErr } = await supabase.from('nilai').upsert({
-                tugas_id: tugas.id,
-                siswa_id: currentUser.id,
-                skor: skorAkhir,
-                jawaban_siswa: jawabanRecord,
-                pelanggaran_tab: tabViolations,
-                status_pengerjaan: 'Selesai'
-            }, { onConflict: 'tugas_id,siswa_id' });
+            const { error: saveErr, skorAkhir } = await persistNilai('Selesai', { calculateScore: true });
 
             if (saveErr) {
                 alert('Gagal mengirim jawaban: ' + saveErr.message);
@@ -1183,6 +1347,9 @@ async function mulaiCBT(tugas, currentUser, rootContainer) {
                 return;
             }
 
+            isFinishedOrExited = true;
+            cleanupListeners();
+
             alert(skorAkhir !== null
                 ? `Jawaban berhasil dikirim! Skor Objektif (PG & Checkbox) Anda: ${skorAkhir}`
                 : 'Jawaban berhasil dikirim! Menunggu penilaian guru.');
@@ -1191,4 +1358,26 @@ async function mulaiCBT(tugas, currentUser, rootContainer) {
     }
 
     renderCurrentPage();
+
+    // Gunakan workspace.onclick agar selalu hanya ada 1 handler aktif untuk paket ujian yang sedang dibuka
+    workspace.onclick = (e) => {
+        const btn = e.target.closest('.btn-goto-soal');
+        if (!btn) return;
+
+        const rawGoto = btn.getAttribute('data-goto');
+        const targetIdx = Number.parseInt(rawGoto ?? '', 10);
+
+        if (Number.isNaN(targetIdx) || targetIdx < 0 || targetIdx >= totalPages) return;
+        if (targetIdx === currentPage) return;
+
+        saveCurrentPageAnswer();
+        currentPage = targetIdx;
+        renderCurrentPage();
+
+        persistNilai(existingNilai?.status_pengerjaan || 'Sedang Mengerjakan', {
+            calculateScore: false
+        }).catch((err) => {
+            console.warn('Simpan draf nomor soal tertunda:', err);
+        });
+    };
 }
